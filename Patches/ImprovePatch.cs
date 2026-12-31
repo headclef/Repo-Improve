@@ -7,41 +7,27 @@ namespace Improve.Patches;
 [HarmonyPatch]
 internal static class HaulTrackerPatch
 {
-    private static int _haulAtLevelStart;
-
     /// <summary>
-    /// Snapshot the run haul at the start of each level.
-    /// This is our baseline — we only count haul earned DURING this level.
-    /// </summary>
-    [HarmonyPatch(typeof(StatsManager), nameof(StatsManager.PlayerAdd))]
-    [HarmonyPostfix]
-    private static void PlayerAdd_Postfix(string _steamID)
-    {
-        if (PlayerAvatar.instance == null) return;
-        if (_steamID != PlayerAvatar.instance.steamID) return;
-
-        _haulAtLevelStart = StatsManager.instance.GetRunStatTotalHaul();
-        Improve.Logger.LogDebug($"Level start baseline: {_haulAtLevelStart}");
-    }
-
-    /// <summary>
-    /// Capture haul delta when leaving a level.
-    /// Only the haul earned during THIS level is added to lifetime total.
+    /// Fold any haul earned since we last looked into the lifetime total, just before the game
+    /// runs its end-of-scene logic. We bank on EVERY scene switch with no "are we in a level?"
+    /// gate: when a level is completed the game has already advanced the current level to the
+    /// post-level shop (RunManager.ChangeLevel / UpdateLevel set levelCurrent before calling
+    /// OnSceneSwitch), so gating on RunIsLevel() — which reads the current level — would skip the
+    /// very transition that ends a map. SaveData.BankRunHaul is idempotent against the cumulative
+    /// run haul, so banking on shop / lobby transitions too is harmless: the delta is 0 when no
+    /// new haul was earned. Fires on host (ChangeLevel) and clients (UpdateLevel via RPC) alike.
     /// </summary>
     [HarmonyPatch(typeof(SemiFunc), nameof(SemiFunc.OnSceneSwitch))]
     [HarmonyPrefix]
-    private static void OnSceneSwitch_Prefix()
-    {
-        if (!SemiFunc.RunIsLevel()) return;
+    private static void OnSceneSwitch_Prefix() => SaveData.BankRunHaul();
 
-        int currentRunHaul = StatsManager.instance.GetRunStatTotalHaul();
-        int delta = currentRunHaul - _haulAtLevelStart;
-
-        if (delta <= 0) return;
-
-        SaveData.LifetimeHaul.Value += delta;
-        Improve.Logger.LogInfo($"Level haul captured: +{delta} (lifetime: {SaveData.LifetimeHaul.Value})");
-    }
+    /// <summary>
+    /// A saved run was loaded (Continue). Its restored haul was already banked by the session
+    /// that saved it, so re-baseline rather than banking the whole loaded total a second time.
+    /// </summary>
+    [HarmonyPatch(typeof(StatsManager), nameof(StatsManager.LoadGame))]
+    [HarmonyPostfix]
+    private static void LoadGame_Postfix() => SaveData.MarkHaulBaselineStale();
 }
 
 
@@ -52,46 +38,73 @@ internal static class StatApplyPatch
     private static Coroutine? _deferredApply;
 
     /// <summary>
-    /// When the player is added to a level, defer initial application
-    /// and start the watchdog coroutine.
+    /// When the player is added to a level, defer initial application and start the
+    /// watchdog coroutine. Gated to actual levels: these hooks fire from PUN RPC handlers
+    /// (PlayerAdd via AddToStatsManagerRPC, ReceiveSyncData) during the join/scene-sync
+    /// handshake, so they must do NOTHING while the game is connecting or loading — the
+    /// avatar re-derives everything from the dictionaries on the next level spawn anyway.
+    /// The whole body is wrapped so a stray exception can never propagate back into the
+    /// game's RPC dispatch and freeze networking (a permanent loading screen).
     /// </summary>
     [HarmonyPatch(typeof(StatsManager), nameof(StatsManager.PlayerAdd))]
     [HarmonyPostfix]
     private static void PlayerAdd_Postfix(string _steamID)
     {
-        if (!SemiFunc.RunIsLevel()) return;
-        if (PlayerAvatar.instance == null) return;
-        if (_steamID != PlayerAvatar.instance.steamID) return;
+        try
+        {
+            if (!SemiFunc.RunIsLevel()) return;
+            if (PlayerAvatar.instance == null) return;
+            if (_steamID != PlayerAvatar.instance.steamID) return;
 
-        // ApplyStats is an idempotent reconcile, so repeated PlayerAdd / sync triggers
-        // never double-apply. ScheduleApply just debounces rapid back-to-back triggers.
-        Improve.Logger.LogDebug("Player data added — scheduling Improve stat application...");
-        ScheduleApply();
-        StartWatchdog();
+            // ApplyStats is an idempotent reconcile, so repeated PlayerAdd / sync triggers
+            // never double-apply. ScheduleApply just debounces rapid back-to-back triggers.
+            Improve.Logger.LogDebug("Player data added — scheduling Improve stat application...");
+            ScheduleApply();
+            StartWatchdog();
+        }
+        catch (System.Exception ex)
+        {
+            Improve.Logger.LogWarning($"PlayerAdd hook skipped: {ex.Message}");
+        }
     }
 
     /// <summary>
     /// After a network sync completes, external data may have overwritten
-    /// our local stat values. Immediately enforce our allocations.
+    /// our local stat values. Immediately enforce our allocations. Runs from a PUN RPC
+    /// handler, so it is level-gated and fully guarded (see PlayerAdd_Postfix).
     /// </summary>
     [HarmonyPatch(typeof(PunManager), nameof(PunManager.ReceiveSyncData))]
     [HarmonyPostfix]
     private static void ReceiveSyncData_Postfix(bool finalChunk)
     {
-        if (!finalChunk) return;
-        if (!SemiFunc.RunIsLevel()) return;
+        try
+        {
+            if (!finalChunk) return;
+            if (!SemiFunc.RunIsLevel()) return;
 
-        // Sync may have overwritten our local values — reconcile immediately.
-        Improve.Logger.LogDebug("Sync complete — reconciling Improve allocations...");
-        SaveData.ApplyStats();
+            // Sync may have overwritten our local values — reconcile immediately.
+            Improve.Logger.LogDebug("Sync complete — reconciling Improve allocations...");
+            SaveData.ApplyStats();
+        }
+        catch (System.Exception ex)
+        {
+            Improve.Logger.LogWarning($"ReceiveSyncData hook skipped: {ex.Message}");
+        }
     }
 
     /// <summary>
     /// When leaving a level, just stop our coroutines. We deliberately KEEP the per-run
     /// tracking (_appliedBase / _appliedDelta): the next level reconciles against it,
     /// which both prevents re-stacking our bonus AND folds in any shop purchase made
-    /// between levels. We do NOT strip the bonus here — values stay consistent in the
-    /// truck/shop, and the next level's reconcile derives the correct base.
+    /// between levels.
+    ///
+    /// We do NOT invalidate <see cref="StatEffectApplier"/> here: R.E.P.O. keeps the same
+    /// PlayerController alive across truck↔level scene switches within a run, so its live
+    /// fields still carry the client-side bonus. Wiping the applier's tracking while the
+    /// avatar survives would make the next tick re-add the bonus onto a field that already
+    /// has it — doubling Sprint/Stamina/Grab Range on every "leave and re-enter". The applier
+    /// reconciles against the live field itself and re-baselines only when the avatar instance
+    /// actually changes (a genuine fresh spawn), so no scene-switch reset is needed.
     /// </summary>
     [HarmonyPatch(typeof(SemiFunc), nameof(SemiFunc.OnSceneSwitch))]
     [HarmonyPrefix]
@@ -114,7 +127,10 @@ internal static class StatApplyPatch
     {
         StopWatchdog();
         StopDeferredApply();
+        StatEffectApplier.Invalidate();
+        RelayReporter.Clear();
         SaveData.ClearTracking();
+        SaveData.MarkHaulBaselineStale();
     }
 
     /// <summary>
@@ -138,7 +154,7 @@ internal static class StatApplyPatch
 
     /// <summary>
     /// Wait a few frames for the game, host sync, and other mods to finish setting
-    /// base stat values, then apply Improve allocations. The FIRST run this level
+    /// base stat values, then apply Improve allocations. The FIRST run this scene
     /// establishes the base via ApplyStats; any later run enforces (idempotent) so
     /// allocations are never stacked on top of an already-boosted value.
     /// </summary>
@@ -151,7 +167,12 @@ internal static class StatApplyPatch
         _deferredApply = null;
         if (!SemiFunc.RunIsLevel()) yield break;
 
-        SaveData.ApplyStats();  // idempotent reconcile — correct whether first apply or re-apply
+        try
+        {
+            SaveData.ApplyStats();       // idempotent reconcile of the dictionaries
+            StatEffectApplier.Apply();   // co-op client only: top the live components up to full
+        }
+        catch (System.Exception ex) { Improve.Logger.LogWarning($"Deferred apply skipped: {ex.Message}"); }
     }
 
     /// <summary>
@@ -181,7 +202,14 @@ internal static class StatApplyPatch
 
         while (SemiFunc.RunIsLevel())
         {
-            SaveData.EnforceStats();
+            try
+            {
+                SaveData.EnforceStats();
+                StatEffectApplier.Apply(); // co-op client only: keep the live components at full
+                RelayReporter.Report();    // hand the host-simulated stats to Relay
+                SaveData.BankRunHaul(); // also bank in-level, so the final map isn't lost if its scene switch is missed
+            }
+            catch (System.Exception ex) { Improve.Logger.LogWarning($"Watchdog tick skipped: {ex.Message}"); }
             yield return new WaitForSeconds(0.5f);
         }
 

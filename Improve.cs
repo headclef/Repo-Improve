@@ -8,11 +8,12 @@ namespace Improve;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
 [BepInDependency("nickklmao.menulib", BepInDependency.DependencyFlags.HardDependency)]
+[BepInDependency("headclef.Relay", BepInDependency.DependencyFlags.HardDependency)]
 public class Improve : BaseUnityPlugin
 {
     private const string PluginGuid = "headclef.Improve";
     private const string PluginName = "Improve";
-    private const string PluginVersion = "1.1.2";
+    private const string PluginVersion = "1.2.1";
 
     internal static Improve Instance { get; private set; } = null!;
     internal new static ManualLogSource Logger => Instance._logger;
@@ -57,5 +58,6 @@ public class Improve : BaseUnityPlugin
             new ConfigDescription(
                 "Base haul cost for level 1. Haul to reach level N is baseCost x difficulty x N^2.",
                 new AcceptableValueRange<int>(100000, 10000000)));
+
     }
 }

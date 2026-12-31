@@ -254,13 +254,9 @@ public static class ImproveMenu
 
     private static string FormatHaul(int value)
     {
-        if (value >= 1_000_000_000)
-            return (value / 1_000_000_000D).ToString("0.##") + "B";
-        if (value >= 1_000_000)
-            return (value / 1_000_000D).ToString("0.##") + "M";
-        if (value >= 1_000)
-            return (value / 1_000D).ToString("0.##") + "K";
-        
-        return value.ToString("N0");
+        // LifetimeHaul is stored in raw currency; the game shows currency in thousands as "$<n>K",
+        // so divide by 1000 and append "K" to match. A 35K map then reads 15000K -> 15035K, and a
+        // 510K map 15000K -> 15510K.
+        return (value / 1_000) + "K";
     }
 }
